@@ -1,40 +1,27 @@
-//
-//  RainView.swift
-//  Disdrometer
-//
-//  Layer-backed view that renders the rain: a container holding the rain
-//  and splash emitters, and a lightning flash layer on top. Settings arrive as a RainConfiguration and are applied to
-//  the live emitter cells so falling drops aren't reset.
-//
-//  Created by Dylan Fraser on 6/17/26.
-//
-
 import AppKit
+import Combine
 
+/// Surface rain collides with window outlines while foreground rain keeps large windows rainy.
 final class RainView: NSView {
-  private static let splashCellName = "splash"
-
-  private static func rainCellName(_ index: Int) -> String { "rain\(index)" }
-
   private let rainContainer = CALayer()
-  private let rainEmitter = CAEmitterLayer()
-  private let splashEmitter = CAEmitterLayer()
+  private let rainEmitter = RainEmitter()
+  private let foregroundRain = RainEmitter()
+  private let splashes = SurfaceSplashes()
   private let flashLayer = CALayer()
-
-  /// Last rendered sprite inputs, so sprites are only rebuilt when needed.
-  private var renderedSprite: (spec: DropSprite.Spec, scale: CGFloat)?
+  private let collisionMask = CAShapeLayer()
+  private var surfaceTimer: Timer?
+  private var windows: [RainWindowFrame] = []
+  private let preferences = RainVisualPreferences.shared
+  private var preferencesObserver: AnyCancellable?
+  private let horizontalFade = CAGradientLayer()
+  private let verticalFade = CAGradientLayer()
 
   var configuration = RainConfiguration.default {
-    didSet {
-      if configuration != oldValue { refresh() }
-    }
+    didSet { if configuration != oldValue { refresh() } }
   }
 
-  /// Extra wind from gusts, added to the configured angle.
   var gustOffsetDegrees: CGFloat = 0 {
-    didSet {
-      if gustOffsetDegrees != oldValue { refresh() }
-    }
+    didSet { if gustOffsetDegrees != oldValue { refresh() } }
   }
 
   override init(frame frameRect: NSRect) {
@@ -47,49 +34,60 @@ final class RainView: NSView {
     setupLayers()
   }
 
+  deinit { surfaceTimer?.invalidate() }
+
   private func setupLayers() {
     wantsLayer = true
-    guard let rootLayer = layer else { return }
-
-    rainContainer.masksToBounds = true
-
-    rainEmitter.emitterShape = .line
-    rainEmitter.emitterCells = DepthLayer.all.indices.map { index in
-      let cell = CAEmitterCell()
-      cell.name = Self.rainCellName(index)
-      cell.scale = DepthLayer.all[index].scale
-      cell.scaleRange = DepthLayer.all[index].scale * 0.1
-      return cell
+    guard let layer else { return }
+    rainContainer.mask = horizontalFade
+    horizontalFade.mask = verticalFade
+    for fade in [horizontalFade, verticalFade] {
+      fade.colors = [
+        NSColor.clear.cgColor, NSColor.white.cgColor, NSColor.white.cgColor, NSColor.clear.cgColor,
+      ]
     }
-
-    let splash = CAEmitterCell()
-    splash.name = Self.splashCellName
-    splash.lifetime = 0.45
-    splash.lifetimeRange = 0.15
-    splash.emissionLongitude = .pi // straight up; rain falls at longitude 0
-    splash.emissionRange = .pi / 2.5
-    splash.yAcceleration = -500
-    splash.scaleRange = 0.3
-    splashEmitter.emitterShape = .line
-    splashEmitter.emitterCells = [splash]
-
+    horizontalFade.startPoint = CGPoint(x: 0, y: 0.5)
+    horizontalFade.endPoint = CGPoint(x: 1, y: 0.5)
+    verticalFade.startPoint = CGPoint(x: 0.5, y: 0)
+    verticalFade.endPoint = CGPoint(x: 0.5, y: 1)
+    preferencesObserver = preferences.objectWillChange.sink { [weak self] in
+      // Published changes arrive before assignment; render the resulting settings on the next turn.
+      DispatchQueue.main.async { self?.refresh() }
+    }
     flashLayer.backgroundColor = NSColor.white.cgColor
     flashLayer.opacity = 0
-
-    rootLayer.addSublayer(rainContainer)
+    layer.addSublayer(rainContainer)
     rainContainer.addSublayer(rainEmitter)
-    rainContainer.addSublayer(splashEmitter)
-    rootLayer.addSublayer(flashLayer)
+    rainContainer.addSublayer(splashes)
+    foregroundRain.plane = .foreground
+    rainContainer.addSublayer(foregroundRain)
+    layer.addSublayer(flashLayer)
+    rainEmitter.mask = collisionMask
+  }
 
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    surfaceTimer?.invalidate()
+    surfaceTimer = nil
+    guard window != nil else { return }
+    updateSurfaces()
+    // Window metadata has no push notifications without Accessibility access.
+    surfaceTimer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.updateSurfaces() }
+    }
+    if let surfaceTimer { RunLoop.main.add(surfaceTimer, forMode: .common) }
+  }
+
+  private func updateSurfaces() {
+    guard let window else { return }
+    let snapshot = WindowSurfaces.windows(on: window.frame)
+    guard snapshot != windows else { return }
+    windows = snapshot
     refresh()
   }
 
   override func layout() {
     super.layout()
-    withoutAnimation {
-      flashLayer.frame = bounds
-      rainContainer.frame = bounds
-    }
     refresh()
   }
 
@@ -103,21 +101,12 @@ final class RainView: NSView {
     refresh()
   }
 
-  /// Plays a brief double flicker of lightning across the whole view. Peaks
-  /// are kept dim and two flashes stay well under the three-per-second
-  /// photosensitivity limit.
   func flashLightning() {
     let flicker = CAKeyframeAnimation(keyPath: "opacity")
     flicker.values = [0, 0.18, 0.03, 0.12, 0]
     flicker.keyTimes = [0, 0.08, 0.3, 0.4, 1]
     flicker.duration = 0.8
     flashLayer.add(flicker, forKey: "lightning")
-  }
-
-  // MARK: - Updates
-
-  private var angleDegrees: CGFloat {
-    CGFloat(configuration.angleDegrees) + gustOffsetDegrees
   }
 
   private var isOutlined: Bool {
@@ -129,97 +118,44 @@ final class RainView: NSView {
   }
 
   private func refresh() {
-    withoutAnimation {
-      updateSprites()
-      updateEmitters()
-    }
-  }
-
-  /// Mutating cells through the layer's key paths keeps in-flight particles;
-  /// replacing `emitterCells` would wipe them.
-  private func setCell(_ emitter: CAEmitterLayer, _ name: String, _ property: String, _ value: Any?) {
-    emitter.setValue(value, forKeyPath: "emitterCells.\(name).\(property)")
-  }
-
-  private func updateSprites() {
-    let scale = window?.backingScaleFactor ?? 2
-    let spec = DropSprite.Spec(
-      style: configuration.dropStyle,
-      angleDegrees: angleDegrees,
-      lengthScale: RainGeometry.streakLengthScale(fallSpeed: CGFloat(configuration.fallSpeed)),
-      outlined: isOutlined
-    )
-    if let renderedSprite, renderedSprite.spec == spec, renderedSprite.scale == scale { return }
-    let outlineChanged = renderedSprite?.spec.outlined != spec.outlined || renderedSprite?.scale != scale
-    renderedSprite = (spec, scale)
-
-    let drop = DropSprite.image(spec, scale: scale)
-    for index in DepthLayer.all.indices {
-      setCell(rainEmitter, Self.rainCellName(index), "contents", drop)
-      setCell(rainEmitter, Self.rainCellName(index), "contentsScale", scale)
-    }
-    if outlineChanged {
-      setCell(splashEmitter, Self.splashCellName, "contents", DropSprite.splashImage(outlined: spec.outlined, scale: scale))
-      setCell(splashEmitter, Self.splashCellName, "contentsScale", scale)
-    }
-
-    let renderMode: CAEmitterLayerRenderMode = spec.outlined ? .unordered : .additive
-    rainEmitter.renderMode = renderMode
-    splashEmitter.renderMode = renderMode
-  }
-
-  private func updateEmitters() {
-    let area = rainContainer.bounds
-    let angle = angleDegrees
-    let line = RainGeometry.emitterLine(in: area, angleDegrees: angle)
-    rainEmitter.emitterPosition = line.position
-    rainEmitter.emitterSize = CGSize(width: line.width, height: 1)
-
-    let fallSpeed = CGFloat(configuration.fallSpeed)
-    let opacity = CGFloat(configuration.opacity)
-    let tint = configuration.dropColor.nsColor
-    // Intensity is per 1000 pt of width; the emitter line is wider than the
-    // screen when the wind blows, and drops from the extra width land on it.
-    let ratePerShare = CGFloat(configuration.intensity) * line.width / 1000
-    var splashRate: CGFloat = 0
-
-    for (index, depth) in DepthLayer.all.enumerated() {
-      let share = configuration.depthEnabled ? depth.share : (depth == .near ? 1 : 0)
-      let speed = fallSpeed * depth.speedFactor
-      let lifetime = RainGeometry.lifetime(height: area.height, fallSpeed: speed, angleDegrees: angle)
-      let alpha = opacity * depth.alphaFactor
-      let name = Self.rainCellName(index)
-
-      setCell(rainEmitter, name, "birthRate", Float(ratePerShare * share))
-      setCell(rainEmitter, name, "lifetime", Float(lifetime))
-      setCell(rainEmitter, name, "velocity", speed)
-      setCell(rainEmitter, name, "velocityRange", speed * RainGeometry.velocitySpread)
-      setCell(rainEmitter, name, "emissionLongitude", RainGeometry.radians(angle))
-      setCell(rainEmitter, name, "color", tint.withAlphaComponent(alpha).cgColor)
-      // Fade each drop to 40% of its starting opacity by the time it leaves
-      // the bottom of the screen.
-      setCell(rainEmitter, name, "alphaSpeed", Float(-alpha * 0.6 / lifetime))
-
-      if depth.splashes {
-        // Two droplets per drop that lands on the visible width.
-        splashRate += CGFloat(configuration.intensity) * area.width / 1000 * share * 2
-      }
-    }
-
-    splashEmitter.emitterPosition = CGPoint(x: area.midX, y: area.minY + 1)
-    splashEmitter.emitterSize = CGSize(width: area.width, height: 1)
-    let splash = Self.splashCellName
-    setCell(splashEmitter, splash, "birthRate", Float(configuration.splashesEnabled ? splashRate : 0))
-    setCell(splashEmitter, splash, "velocity", 60 + fallSpeed * 0.05)
-    setCell(splashEmitter, splash, "velocityRange", 40)
-    setCell(splashEmitter, splash, "color", tint.withAlphaComponent(opacity * 0.8).cgColor)
-    setCell(splashEmitter, splash, "alphaSpeed", Float(-opacity * 1.6))
-  }
-
-  private func withoutAnimation(_ body: () -> Void) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    body()
-    CATransaction.commit()
+    defer { CATransaction.commit() }
+    rainContainer.frame = bounds
+    splashes.frame = bounds
+    updateViewportFade()
+    for emitter in [rainEmitter, foregroundRain] {
+      emitter.isHidden = !preferences.rainEnabled
+      emitter.birthRate = preferences.rainEnabled ? 1 : 0
+    }
+    rainEmitter.frame = bounds
+    foregroundRain.frame = bounds
+    flashLayer.frame = bounds
+    collisionMask.frame = bounds
+    let angle = CGFloat(configuration.angleDegrees) + gustOffsetDegrees
+    let appearance = (outlined: isOutlined, scale: window?.backingScaleFactor ?? 2)
+    rainEmitter.update(configuration: configuration, angle: angle, appearance: appearance)
+    updateMask(angle: angle)
+    foregroundRain.update(configuration: configuration, angle: angle, appearance: appearance)
+    let surfaces = WindowCollisions.surfaces(windows: windows, bounds: bounds, angle: angle)
+    splashes.update(
+      surfaces: surfaces,
+      configuration: preferences.splashes(enabled: configuration.splashesEnabled),
+      appearance: SplashAppearance(
+        outlined: appearance.outlined, scale: appearance.scale,
+        angle: angle, tint: configuration.dropColor.nsColor))
+  }
+
+  private func updateMask(angle: CGFloat) {
+    collisionMask.path = WindowCollisions.rainPath(
+      frames: windows.map(\.frame), bounds: bounds, angle: angle)
+  }
+  private func updateViewportFade() {
+    horizontalFade.frame = bounds
+    verticalFade.frame = bounds
+    let x = min(16 / max(bounds.width, 1), 0.25)
+    let y = min(16 / max(bounds.height, 1), 0.25)
+    horizontalFade.locations = [0, NSNumber(value: Double(x)), NSNumber(value: Double(1 - x)), 1]
+    verticalFade.locations = [0, NSNumber(value: Double(y)), NSNumber(value: Double(1 - y)), 1]
   }
 }

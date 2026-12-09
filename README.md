@@ -7,7 +7,7 @@ A lightweight macOS menu-bar app that adds a customizable rain overlay to your d
 * **Lives in the menu bar:** No Dock icon clutter. All controls are tucked away in the menu bar dropdown, and the icon shows at a glance whether it's raining, paused or off.
 * **Multi-display support:** Covers every connected monitor.
 * **Click-through overlays:** The rain windows ignore mouse events, so they never interfere with your actual work.
-* **Layered, natural-looking rain:** Three depth layers for parallax, tapered streaks that stretch with speed, splashes along the bottom edge, optional wind gusts and lightning.
+* **Layered, natural-looking rain:** Three depth layers for parallax, tapered streaks that stretch with speed, splashes on exposed window tops and along the bottom edge, optional wind gusts and lightning.
 * **Rain sounds:** Optional recorded rain, wind and thunder, mixed live to match what's on screen.
 * **Visible on any background:** An outlined drop style for light windows, picked automatically in Light Mode.
 * **Stays out of your screenshots:** Hidden from screenshots, recordings and screen sharing by default.
@@ -55,17 +55,31 @@ xcodebuild test -scheme Disdrometer -destination 'platform=macOS'
 The project uses a lightweight MVVM approach, mixing SwiftUI for the menu-bar interface with Core Animation for the actual rain rendering.
 
 ```text
-DisdrometerApp.swift   → Entry point, app delegate and menu bar icon
+DisdrometerApp.swift   → Entry point and app delegate
+StatusMenu.swift       → Native status icon, anchored popover and content sizing
 MenuBarView.swift      → The SwiftUI dropdown (sliders, pickers, toggles, Reset/About/Quit)
 RainController.swift   → Owns settings, pause logic, launch-at-login and the rain windows
 SystemMonitor.swift    → Watches lock, display sleep, user switching, Low Power Mode, Reduce Motion
 EffectsScheduler.swift → Times wind gusts and lightning, shared across displays
-RainSound.swift        → Mixes the rain, wind and thunder recordings with AVAudioEngine
+RainSound.swift        → Playback and fades
+RainThunder.swift      → Independent thunder timing and playback
+RainSoundPreferences.swift → Persisted muffle and thunder controls
+RainAudioGraph.swift   → AVAudioEngine connections and recording layers
+RainSoundBuffers.swift → Recording discovery and seamless loop decoding
+SoundMix.swift         → Rain, wind and thunder levels derived from the visual settings
 Sounds/                → The recordings (see below)
 RainWindow.swift       → The borderless, click-through NSWindow (one per display)
-RainView.swift         → The NSView hosting the rain/splash emitters and lightning layer
+RainView.swift         → Coordinates rain, window collisions, splashes and lightning
+RainEmitter.swift      → Falling particles and live sprite updates
+WindowSurfaces.swift   → Onscreen window metadata
+WindowCollisions.swift → Exposed top/side surfaces and swept rain shadows
+SurfaceSplashes.swift  → Window-anchored beads and spray, retained by window ID
+SplashConfiguration.swift → Independent splash appearance, rate and surface selection
+RainVisualPreferences.swift → Persisted rain visibility and splash controls
 RainStyle.swift        → Drop styles, colours, blending, depth layers and the RainConfiguration snapshot
-DropSprite.swift       → Pure emitter geometry and procedural drop sprite rendering
+RainGeometry.swift     → Wind drift, particle directions and lifetimes
+DropSprite.swift       → Procedural drop sprite rendering
+RainConfiguration.swift → Visual defaults and slider ranges
 ```
 
 ## Settings
@@ -74,7 +88,7 @@ You can tweak the rain in real time from the menu bar. Hit **Reset** at any time
 
 | Parameter | Range | What it does |
 | --- | --- | --- |
-| **Intensity** | 20–400 drops/s | How heavily it's raining, per 1000 pt of screen width so every display looks equally dense |
+| **Intensity** | 20–1800 drops/s | How heavily it's raining, per 1000 pt of screen width so every display looks equally dense |
 | **Fall Speed** | 200–1600 pt/s | How fast the drops travel |
 | **Wind Angle** | -30° to 30° | How far the rain slants left or right |
 | **Opacity** | 10–100% | Visual transparency of the drops |
@@ -86,17 +100,33 @@ You can tweak the rain in real time from the menu bar. Hit **Reset** at any time
 | Setting | What it does |
 | --- | --- |
 | **Depth Layers** | Adds smaller, slower, dimmer distant rain behind the main drops |
-| **Splashes** | Droplets bounce up where rain hits the bottom of the screen |
 | **Wind Gusts** | The wind angle sways gently over time |
 | **Lightning** | Occasional dim double-flicker. Off by default and always disabled while Reduce Motion is on |
 | **Blending** | Glow (best on dark backgrounds), Outlined (visible on light ones), or Auto (follows Light/Dark Mode) |
+
+**Splashes**
+
+Falling Rain can be switched off while splashes continue. Splash settings are independent of rain intensity, speed and opacity. Existing droplets follow their window when it moves; display borders don't emit spray, and the overlay fades softly at the screen edge.
+
+| Setting | What it does |
+| --- | --- |
+| **Splashes** | Enables or hides all impact spray |
+| **Splash Density** | 0–1800 impacts/s per 1000 points of rain-fed edge |
+| **Droplet Size** | 0.25–2.5 times the normal bead and mist size |
+| **Splash Opacity** | 0–100%, independent of falling rain |
+| **Bounce** | 20–220 pt/s launch speed for splash droplets |
+| **Window Tops** | Enables spray on exposed upper edges |
+| **Vertical Sides** | Enables wind-driven spray on exposed window sides |
+| **Desktop Bottom** | Optional bottom-edge impacts, off by default |
 
 **Sound**
 
 | Setting | What it does |
 | --- | --- |
-| **Rain & Wind Sounds** | Off by default. Intensity crossfades light, medium and heavy rain; faster rain sounds crisper; wind follows the angle and gusts; Splashes add close-up drops, Depth Layers a distant wash, and each lightning flash brings thunder from a random distance |
+| **Rain & Wind Sounds** | Off by default. Intensity crossfades light, medium and heavy rain; faster rain sounds crisper; wind follows the angle and gusts; Splashes add close-up drops, Depth Layers a distant wash, and independent thunder rolls at intervals when Thunder is enabled |
 | **Volume** | 0–100% |
+| **Muffle** | 0–100%; progressively softens high frequencies across rain, wind and thunder |
+| **Thunder** | Independent rolls every 12–30 seconds; also follows lightning when enabled |
 
 **Options**
 
